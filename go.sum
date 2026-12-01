@@ -43,8 +43,8 @@ github.com/rogpeppe/go-internal v1.9.0/go.mod h1:WtVeX8xhTBvf0smdhujwtBcq4Qrzq/f
 github.com/rs/xid v1.5.0/go.mod h1:trrq9SKmegXys3aeAKXMUTdJsYXVwGY3RLcfgqegfbg=
 github.com/rs/zerolog v1.33.0 h1:1cU2KZkvPxNyfgEmhHAz/1A9Bz+llsdYzklWFzgp0r8=
 github.com/rs/zerolog v1.33.0/go.mod h1:/7mN4D5sKwJLZQ2b/znpjC3/GQWY/xaDXUM0kKWRHss=
-github.com/seabird-chat/seabird-go v0.8.2 h1:RzIb2tl8Vu5MQiABI8lL/20GMjRd7mRrYyoFfC1XSxI=
-github.com/seabird-chat/seabird-go v0.8.2/go.mod h1:KQT3mMkfVMlbwdAJSK/zYsni+S8AiAH7oAbvHDcAYrk=
+github.com/seabird-chat/seabird-go v0.9.0 h1:sTeYv371fcQUkU/brYuZQfyRL0k9MXYQU3RFYv609B4=
+github.com/seabird-chat/seabird-go v0.9.0/go.mod h1:KQT3mMkfVMlbwdAJSK/zYsni+S8AiAH7oAbvHDcAYrk=
 github.com/stretchr/testify v1.8.4 h1:CcVxjf3Q8PM0mHUKJCdn+eZZtm5yQwehR5yeSVQQcUk=
 github.com/stretchr/testify v1.8.4/go.mod h1:sz/lmYIOXD/1dqDmKjjqLyZ2RngseejIcXlSw2iwfAo=
 go.opentelemetry.io/auto/sdk v1.1.0 h1:cH53jehLUN6UFLY71z+NDOiNJqDdPRaXzTel0sJySYA=

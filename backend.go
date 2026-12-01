@@ -275,7 +275,16 @@ func (b *Backend) handleMessageCreate(s *discordgo.Session, m *discordgo.Message
 		return
 	}
 
-	b.handleMessageCreateImpl(s, m)
+	// The attachments of a reply reply to the same message as its text does.
+	fromDM, err := ComesFromDM(s, m)
+	if err != nil {
+		b.logger.Warn().Err(err).Msg("failed to determine if message is private")
+	}
+	reply := replyTo(m.Message, fromDM)
+
+	if err == nil {
+		b.handleMessageCreateImpl(s, m, fromDM, reply)
+	}
 
 	// All attachments count as regular message events
 	source := &pb.ChannelSource{
@@ -288,19 +297,15 @@ func (b *Backend) handleMessageCreate(s *discordgo.Session, m *discordgo.Message
 
 	for _, a := range m.Attachments {
 		b.writeEvent(&pb.ChatEvent{Inner: &pb.ChatEvent_Message{Message: &pb.MessageEvent{
-			Source: source,
-			Text:   fmt.Sprintf("%s: %s", a.Filename, a.URL),
+			Id:      m.ID,
+			Source:  source,
+			Text:    fmt.Sprintf("%s: %s", a.Filename, a.URL),
+			ReplyTo: reply,
 		}}})
 	}
 }
 
-func (b *Backend) handleMessageCreateImpl(s *discordgo.Session, m *discordgo.MessageCreate) {
-	fromDM, err := ComesFromDM(s, m)
-	if err != nil {
-		b.logger.Warn().Err(err).Msg("failed to determine if message is private")
-		return
-	}
-
+func (b *Backend) handleMessageCreateImpl(s *discordgo.Session, m *discordgo.MessageCreate, fromDM bool, reply *pb.MessageRef) {
 	rawText := ReplaceMentions(b.logger, s, m.Message)
 	if rawText == "" {
 		return
@@ -315,19 +320,23 @@ func (b *Backend) handleMessageCreateImpl(s *discordgo.Session, m *discordgo.Mes
 
 		if isAction {
 			b.writeEvent(&pb.ChatEvent{Inner: &pb.ChatEvent_PrivateAction{PrivateAction: &pb.PrivateActionEvent{
+				Id: m.ID,
 				Source: &pb.User{
 					Id:          m.ChannelID,
 					DisplayName: m.Author.Username,
 				},
 				RootBlock: rootBlock,
+				ReplyTo:   reply,
 			}}})
 		} else {
 			b.writeEvent(&pb.ChatEvent{Inner: &pb.ChatEvent_PrivateMessage{PrivateMessage: &pb.PrivateMessageEvent{
+				Id: m.ID,
 				Source: &pb.User{
 					Id:          m.ChannelID,
 					DisplayName: m.Author.Username,
 				},
 				RootBlock: rootBlock,
+				ReplyTo:   reply,
 			}}})
 		}
 		return
@@ -353,9 +362,11 @@ func (b *Backend) handleMessageCreateImpl(s *discordgo.Session, m *discordgo.Mes
 		arg := msgParts[1]
 
 		b.writeEvent(&pb.ChatEvent{Inner: &pb.ChatEvent_Command{Command: &pb.CommandEvent{
+			Id:      m.ID,
 			Source:  source,
 			Command: command,
 			Arg:     arg,
+			ReplyTo: reply,
 		}}})
 		return
 	}
@@ -374,8 +385,10 @@ func (b *Backend) handleMessageCreateImpl(s *discordgo.Session, m *discordgo.Mes
 		}
 
 		b.writeEvent(&pb.ChatEvent{Inner: &pb.ChatEvent_Mention{Mention: &pb.MentionEvent{
+			Id:        m.ID,
 			Source:    source,
 			RootBlock: rootBlock,
+			ReplyTo:   reply,
 		}}})
 		return
 	}
@@ -388,13 +401,17 @@ func (b *Backend) handleMessageCreateImpl(s *discordgo.Session, m *discordgo.Mes
 
 	if isAction {
 		b.writeEvent(&pb.ChatEvent{Inner: &pb.ChatEvent_Action{Action: &pb.ActionEvent{
+			Id:        m.ID,
 			Source:    source,
 			RootBlock: rootBlock,
+			ReplyTo:   reply,
 		}}})
 	} else {
 		b.writeEvent(&pb.ChatEvent{Inner: &pb.ChatEvent_Message{Message: &pb.MessageEvent{
+			Id:        m.ID,
 			Source:    source,
 			RootBlock: rootBlock,
+			ReplyTo:   reply,
 		}}})
 	}
 }
@@ -407,10 +424,12 @@ func (b *Backend) handleDiscordLog(s *discordgo.Session, m interface{}) {
 	b.logger.Debug().Str("msg_type", fmt.Sprintf("%+T", m)).Msgf("%+v", m)
 }
 
-func (b *Backend) writeSuccess(id string) {
+// writeSuccess reports that a request succeeded, along with the IDs of the
+// messages it sent.
+func (b *Backend) writeSuccess(id string, messageIDs []string) {
 	b.writeEvent(&pb.ChatEvent{
 		Id:    id,
-		Inner: &pb.ChatEvent_Success{Success: &pb.SuccessChatEvent{}},
+		Inner: &pb.ChatEvent_Success{Success: &pb.SuccessChatEvent{MessageIds: messageIDs}},
 	})
 }
 
@@ -430,10 +449,63 @@ func (b *Backend) writeEvent(e *pb.ChatEvent) {
 	}
 }
 
+// handleRequest carries out a request from core and returns the IDs of the
+// messages it sent.
+func (b *Backend) handleRequest(msg *pb.ChatRequest) ([]string, error) {
+	switch v := msg.Inner.(type) {
+	case *pb.ChatRequest_SendMessage:
+		req := v.SendMessage
+		if _, ok := req.Tags[linkPreviewTag]; ok {
+			return nil, nil
+		}
+		return sentIDs(b.sendToChannel(req.ChannelId, req.Text, req.RootBlock, false, req.Author, req.AuthorBackend, req.ReplyTo))
+	case *pb.ChatRequest_SendPrivateMessage:
+		req := v.SendPrivateMessage
+		// TODO: this might not work
+		return sentIDs(b.sendAsBot(req.UserId, withReply(&discordgo.MessageSend{
+			Content: renderMessage(req.Text, req.RootBlock, nil),
+			Flags:   discordgo.MessageFlagsSuppressEmbeds,
+		}, req.UserId, req.ReplyTo)))
+	case *pb.ChatRequest_PerformAction:
+		req := v.PerformAction
+		return sentIDs(b.sendToChannel(req.ChannelId, req.Text, req.RootBlock, true, req.Author, req.AuthorBackend, req.ReplyTo))
+	case *pb.ChatRequest_PerformPrivateAction:
+		req := v.PerformPrivateAction
+		// TODO: this might not work
+		return sentIDs(b.sendAsBot(req.UserId, withReply(&discordgo.MessageSend{
+			Content: "_" + renderMessage(req.Text, req.RootBlock, nil) + "_",
+			Flags:   discordgo.MessageFlagsSuppressEmbeds,
+		}, req.UserId, req.ReplyTo)))
+	case *pb.ChatRequest_JoinChannel:
+		return nil, errors.New("unimplemented for discord")
+	case *pb.ChatRequest_LeaveChannel:
+		return nil, errors.New("unimplemented for discord")
+	case *pb.ChatRequest_UpdateChannelInfo:
+		_, err := b.discord.ChannelEditComplex(v.UpdateChannelInfo.ChannelId, &discordgo.ChannelEdit{
+			Topic: v.UpdateChannelInfo.Topic,
+		})
+		return nil, err
+	default:
+		b.logger.Warn().Msgf("unknown msg type: %T", msg.Inner)
+		return nil, nil
+	}
+}
+
+// sentIDs turns the ID of a sent message into the list core is told.
+func sentIDs(messageID string, err error) ([]string, error) {
+	if err != nil {
+		return nil, err
+	}
+	return []string{messageID}, nil
+}
+
 func (b *Backend) handleIngest(ctx context.Context) {
 	ingestStream, err := b.grpc.IngestEventsWithHello(&pb.HelloChatEvent{
 		BackendInfo: &pb.HelloChatEvent_Backend{Type: "discord", Id: b.id, DisplayName: "Discord"},
-		Features:    []pb.BackendFeature{pb.BackendFeature_BACKEND_FEATURE_AUTHOR},
+		Features: []pb.BackendFeature{
+			pb.BackendFeature_BACKEND_FEATURE_AUTHOR,
+			pb.BackendFeature_BACKEND_FEATURE_REPLY,
+		},
 	})
 	if err != nil {
 		b.logger.Warn().Err(err).Msg("got error while calling ingest events")
@@ -481,46 +553,13 @@ func (b *Backend) handleIngest(ctx context.Context) {
 				return
 			}
 
-			switch v := msg.Inner.(type) {
-			case *pb.ChatRequest_SendMessage:
-				req := v.SendMessage
-				if _, ok := req.Tags[linkPreviewTag]; ok {
-					err = nil
-				} else {
-					err = b.sendToChannel(req.ChannelId, req.Text, req.RootBlock, false, req.Author, req.AuthorBackend)
-				}
-			case *pb.ChatRequest_SendPrivateMessage:
-				// TODO: this might not work
-				_, err = b.discord.ChannelMessageSendComplex(v.SendPrivateMessage.UserId, &discordgo.MessageSend{
-					Content: renderMessage(v.SendPrivateMessage.Text, v.SendPrivateMessage.RootBlock, nil),
-					Flags:   discordgo.MessageFlagsSuppressEmbeds,
-				})
-			case *pb.ChatRequest_PerformAction:
-				req := v.PerformAction
-				err = b.sendToChannel(req.ChannelId, req.Text, req.RootBlock, true, req.Author, req.AuthorBackend)
-			case *pb.ChatRequest_PerformPrivateAction:
-				// TODO: this might not work
-				_, err = b.discord.ChannelMessageSendComplex(v.PerformPrivateAction.UserId, &discordgo.MessageSend{
-					Content: "_" + renderMessage(v.PerformPrivateAction.Text, v.PerformPrivateAction.RootBlock, nil) + "_",
-					Flags:   discordgo.MessageFlagsSuppressEmbeds,
-				})
-			case *pb.ChatRequest_JoinChannel:
-				err = errors.New("unimplemented for discord")
-			case *pb.ChatRequest_LeaveChannel:
-				err = errors.New("unimplemented for discord")
-			case *pb.ChatRequest_UpdateChannelInfo:
-				_, err = b.discord.ChannelEditComplex(v.UpdateChannelInfo.ChannelId, &discordgo.ChannelEdit{
-					Topic: v.UpdateChannelInfo.Topic,
-				})
-			default:
-				b.logger.Warn().Msgf("unknown msg type: %T", msg.Inner)
-			}
+			messageIDs, err := b.handleRequest(msg)
 
 			if msg.Id != "" {
 				if err != nil {
 					b.writeFailure(msg.Id, err.Error())
 				} else {
-					b.writeSuccess(msg.Id)
+					b.writeSuccess(msg.Id, messageIDs)
 				}
 			}
 		}

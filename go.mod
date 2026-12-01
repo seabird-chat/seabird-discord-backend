@@ -6,7 +6,7 @@ require (
 	github.com/bwmarrin/discordgo v0.28.1
 	github.com/mattn/go-isatty v0.0.20
 	github.com/rs/zerolog v1.33.0
-	github.com/seabird-chat/seabird-go v0.8.2
+	github.com/seabird-chat/seabird-go v0.9.0
 	github.com/stretchr/testify v1.8.4
 	github.com/yuin/goldmark v1.7.8
 	golang.org/x/sync v0.13.0

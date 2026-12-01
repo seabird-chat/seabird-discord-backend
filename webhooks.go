@@ -27,10 +27,13 @@ var authorMentions = &discordgo.MessageAllowedMentions{
 	Parse: []discordgo.AllowedMentionType{discordgo.AllowedMentionTypeUsers},
 }
 
-// sendToChannel posts a message or action to a channel. One sent on behalf of
-// an author is posted under their name through the channel's webhook, or as
-// the bot with their name in the text if that isn't possible.
-func (b *Backend) sendToChannel(channelID, text string, block *pb.Block, action bool, author *pb.User, authorBackend *pb.Backend) error {
+// sendToChannel posts a message or action to a channel and returns the ID of
+// the message created. One sent on behalf of an author is posted under their
+// name through the channel's webhook, or as the bot with their name in the text
+// if that isn't possible. A reply is native when the bot posts it. Webhooks
+// can't reply, so theirs get a line before the message saying what it replies
+// to.
+func (b *Backend) sendToChannel(channelID, text string, block *pb.Block, action bool, author *pb.User, authorBackend *pb.Backend, reply *pb.ReplyTarget) (string, error) {
 	replace := b.channelReplacer(channelID)
 	render := func(text string, block *pb.Block, action bool) string {
 		content := renderMessage(text, block, replace)
@@ -41,24 +44,23 @@ func (b *Backend) sendToChannel(channelID, text string, block *pb.Block, action 
 	}
 
 	if author == nil {
-		_, err := b.discord.ChannelMessageSendComplex(channelID, &discordgo.MessageSend{
+		return b.sendAsBot(channelID, withReply(&discordgo.MessageSend{
 			Content: render(text, block, action),
 			Flags:   discordgo.MessageFlagsSuppressEmbeds,
-		})
-		return err
+		}, channelID, reply))
 	}
 
 	label := authorLabel(author, authorBackend)
 	if hook := b.channelWebhook(channelID); hook != nil {
-		_, err := b.discord.WebhookExecute(hook.ID, hook.Token, true, &discordgo.WebhookParams{
-			Content:         render(text, block, action),
+		msg, err := b.discord.WebhookExecute(hook.ID, hook.Token, true, &discordgo.WebhookParams{
+			Content:         b.replyLine(channelID, reply) + render(text, block, action),
 			Username:        label,
 			AvatarURL:       b.discord.State.User.AvatarURL(""),
 			AllowedMentions: authorMentions,
 			Flags:           discordgo.MessageFlagsSuppressEmbeds,
 		})
 		if err == nil {
-			return nil
+			return msg.ID, nil
 		}
 		b.logger.Warn().Err(err).Str("channel_id", channelID).Msg("failed to post through webhook, posting as the bot")
 		if isUnknownWebhook(err) {
@@ -66,12 +68,20 @@ func (b *Backend) sendToChannel(channelID, text string, block *pb.Block, action 
 		}
 	}
 
-	_, err := b.discord.ChannelMessageSendComplex(channelID, &discordgo.MessageSend{
+	return b.sendAsBot(channelID, withReply(&discordgo.MessageSend{
 		Content:         render("", withAuthor(label, text, block, action), false),
 		AllowedMentions: authorMentions,
 		Flags:           discordgo.MessageFlagsSuppressEmbeds,
-	})
-	return err
+	}, channelID, reply))
+}
+
+// sendAsBot posts a message as the bot and returns its ID.
+func (b *Backend) sendAsBot(channelID string, send *discordgo.MessageSend) (string, error) {
+	msg, err := b.discord.ChannelMessageSendComplex(channelID, send)
+	if err != nil {
+		return "", err
+	}
+	return msg.ID, nil
 }
 
 // authorLabel is how an author is named, as "alice (IRC)".

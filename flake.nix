@@ -42,7 +42,7 @@
 
           packages.default = pkgs.buildGoModule rec {
             pname = "seabird-discord-backend";
-            version = "0.3.7";
+            version = "0.3.8-dev";
 
             src = ./.;
 

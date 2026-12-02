@@ -91,6 +91,10 @@ func New(config DiscordConfig) (*Backend, error) {
 			discordgo.IntentsGuildMembers |
 			discordgo.IntentsGuildPresences)
 
+	// Keep recent messages so the line on a reply posted through a webhook can
+	// show an excerpt of the message it replies to without fetching it.
+	b.discord.State.MaxMessageCount = 200
+
 	b.discord.AddHandler(b.handleMessageCreate)
 	// discordgo updates its state before calling handlers, so these only need
 	// to say that something changed.

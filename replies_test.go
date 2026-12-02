@@ -23,14 +23,23 @@ type sentRequest struct {
 	Body   map[string]any
 }
 
-// recordingTransport records requests and answers each with a created message
-// whose ID is "sent", or fails with the status set for its path in failures.
+// recordingTransport records requests that send messages and answers each with
+// a created message whose ID is "sent", or fails with the status set for its
+// path in failures. GET requests fetch messages. They're recorded in fetches
+// and answered with the JSON set for their path in messages, or as unknown
+// messages if there is none.
 type recordingTransport struct {
 	requests []sentRequest
 	failures map[string]int
+	fetches  []string
+	messages map[string]string
 }
 
 func (rt *recordingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method == http.MethodGet {
+		return rt.fetch(req), nil
+	}
+
 	body, err := io.ReadAll(req.Body)
 	if err != nil {
 		return nil, err
@@ -53,6 +62,24 @@ func (rt *recordingTransport) RoundTrip(req *http.Request) (*http.Response, erro
 	}, nil
 }
 
+// fetch answers a request for a message.
+func (rt *recordingTransport) fetch(req *http.Request) *http.Response {
+	rt.fetches = append(rt.fetches, req.URL.Path)
+
+	status, respBody := http.StatusNotFound, `{"code":10008,"message":"Unknown Message"}`
+	if failure, ok := rt.failures[req.URL.Path]; ok {
+		status, respBody = failure, `{"code":0,"message":"failed"}`
+	} else if message, ok := rt.messages[req.URL.Path]; ok {
+		status, respBody = http.StatusOK, message
+	}
+	return &http.Response{
+		StatusCode: status,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(respBody)),
+		Request:    req,
+	}
+}
+
 const (
 	webhookPath = "/api/v9/webhooks/hook/tok"
 	chanPath    = "/api/v9/channels/chan/messages"
@@ -71,6 +98,7 @@ func newSendBackend(t *testing.T) (*Backend, *recordingTransport) {
 	rt := &recordingTransport{}
 	session.Client = &http.Client{Transport: rt}
 	session.State.User = &discordgo.User{ID: "bot"}
+	session.State.MaxMessageCount = 200
 	require.NoError(t, session.State.GuildAdd(&discordgo.Guild{
 		ID:       "guild",
 		Channels: []*discordgo.Channel{{ID: "chan", GuildID: "guild", Type: discordgo.ChannelTypeGuildText}},
@@ -659,5 +687,226 @@ func TestHandleRequestMessageIDs(t *testing.T) {
 		ids, err := performAction(t, b, &pb.PerformActionChatRequest{ChannelId: "chan", Text: "waves"})
 		assert.Error(t, err)
 		assert.Empty(t, ids)
+	})
+}
+
+func TestHandleRequestWebhookReplyExcerpts(t *testing.T) {
+	const link = "[alice](<https://discord.com/channels/guild/chan/orig>)"
+
+	alice := &pb.User{DisplayName: "alice"}
+	irc := &pb.Backend{Type: "irc", DisplayName: "IRC"}
+
+	// message is the JSON Discord serves for a message in "chan".
+	message := func(authorID, content string, mentions ...map[string]any) string {
+		data, err := json.Marshal(map[string]any{
+			"id":         "orig",
+			"channel_id": "chan",
+			"content":    content,
+			"author":     map[string]any{"id": authorID, "username": authorID},
+			"mentions":   mentions,
+		})
+		require.NoError(t, err)
+		return string(data)
+	}
+	const origPath = "/api/v9/channels/chan/messages/orig"
+
+	testCases := []struct {
+		name  string
+		reply *pb.ReplyTarget
+		// served is the message Discord returns when it's fetched.
+		served string
+		// fail makes fetching the message fail with this status.
+		fail int
+		want string
+	}{
+		{
+			name:   "excerpt of a fetched message",
+			served: message("bob", "hey did anyone see the new release notes"),
+			want:   "-# ↪ " + link + ": hey did anyone see the new release notes\nhi",
+		},
+		{
+			name:   "unknown author keeps the placeholder name",
+			reply:  &pb.ReplyTarget{MessageId: "orig"},
+			served: message("bob", "hey"),
+			want:   "-# ↪ [Replying to a message](<https://discord.com/channels/guild/chan/orig>): hey\nhi",
+		},
+		{
+			name:   "long text is cut on a rune boundary",
+			served: message("bob", strings.Repeat("é", 100)),
+			want:   "-# ↪ " + link + ": " + strings.Repeat("é", 80) + "…\nhi",
+		},
+		{
+			name:   "text at the limit is not cut",
+			served: message("bob", strings.Repeat("é", 80)),
+			want:   "-# ↪ " + link + ": " + strings.Repeat("é", 80) + "\nhi",
+		},
+		{
+			name:   "space before the cut is dropped",
+			served: message("bob", strings.Repeat("a", 79)+" b"),
+			want:   "-# ↪ " + link + ": " + strings.Repeat("a", 79) + "…\nhi",
+		},
+		{
+			name:   "whitespace and newlines are collapsed",
+			served: message("bob", "a\n\n  b\tc "),
+			want:   "-# ↪ " + link + ": a b c\nhi",
+		},
+		{
+			name:   "mentions are replaced with names",
+			served: message("bob", "<@42> look at this", map[string]any{"id": "42", "username": "carol"}),
+			want:   "-# ↪ " + link + ": @carol look at this\nhi",
+		},
+		{
+			name:   "markdown is escaped",
+			served: message("bob", "*bold* and _this_"),
+			want:   "-# ↪ " + link + ": \\*bold\\* and \\_this\\_\nhi",
+		},
+		{
+			name:   "angle brackets are neutralized",
+			served: message("bob", "<@999> and <b>"),
+			want:   "-# ↪ " + link + ": \\<@999> and \\<b>\nhi",
+		},
+		{
+			name:   "an earlier reply line is dropped",
+			served: message("hook", "-# ↪ [carol](<https://discord.com/channels/guild/chan/x>): old\nactual text"),
+			want:   "-# ↪ " + link + ": actual text\nhi",
+		},
+		{
+			name:   "an earlier reply line alone leaves no excerpt",
+			served: message("hook", "-# ↪ [carol](<https://discord.com/channels/guild/chan/x>)\n"),
+			want:   "-# ↪ " + link + "\nhi",
+		},
+		{
+			name:   "the author prefix on a message posted by the bot is dropped",
+			served: message("bot", "**bob (IRC)**: real text"),
+			want:   "-# ↪ " + link + ": real text\nhi",
+		},
+		{
+			name:   "the author prefix on an action posted by the bot is dropped",
+			served: message("bot", "\\* **bob (IRC)** waves"),
+			want:   "-# ↪ " + link + ": waves\nhi",
+		},
+		{
+			name:   "bold at the start of someone else's message is kept",
+			served: message("bob", "**Note**: keep this"),
+			want:   "-# ↪ " + link + ": \\*\\*Note\\*\\*: keep this\nhi",
+		},
+		{
+			name:   "no text leaves just the link",
+			served: message("bob", ""),
+			want:   "-# ↪ " + link + "\nhi",
+		},
+		{
+			name: "deleted original leaves just the link",
+			want: "-# ↪ " + link + "\nhi",
+		},
+		{
+			name: "failed fetch leaves just the link",
+			fail: http.StatusInternalServerError,
+			want: "-# ↪ " + link + "\nhi",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			b, rt := newSendBackend(t)
+			if tc.served != "" {
+				rt.messages = map[string]string{origPath: tc.served}
+			}
+			if tc.fail != 0 {
+				rt.failures = map[string]int{origPath: tc.fail}
+			}
+			reply := tc.reply
+			if reply == nil {
+				reply = &pb.ReplyTarget{MessageId: "orig", Author: alice}
+			}
+
+			ids, err := sendMessage(t, b, &pb.SendMessageChatRequest{
+				ChannelId: "chan", Text: "hi", Author: alice, AuthorBackend: irc, ReplyTo: reply,
+			})
+			require.NoError(t, err)
+			assert.Equal(t, []string{"sent"}, ids)
+
+			assert.Equal(t, []string{origPath}, rt.fetches)
+			require.Len(t, rt.requests, 1)
+			assert.Equal(t, webhookPath, rt.requests[0].Path)
+			assert.Equal(t, tc.want, rt.requests[0].Body["content"])
+		})
+	}
+
+	t.Run("a cached message is not fetched", func(t *testing.T) {
+		b, rt := newSendBackend(t)
+		require.NoError(t, b.discord.State.MessageAdd(&discordgo.Message{
+			ID: "orig", ChannelID: "chan", GuildID: "guild", Content: "from the cache",
+			Author: &discordgo.User{ID: "bob", Username: "bob"},
+		}))
+
+		_, err := sendMessage(t, b, &pb.SendMessageChatRequest{
+			ChannelId: "chan", Text: "hi", Author: alice, AuthorBackend: irc,
+			ReplyTo: &pb.ReplyTarget{MessageId: "orig", Author: alice},
+		})
+		require.NoError(t, err)
+
+		assert.Empty(t, rt.fetches)
+		require.Len(t, rt.requests, 1)
+		assert.Equal(t, "-# ↪ "+link+": from the cache\nhi", rt.requests[0].Body["content"])
+	})
+
+	t.Run("a cached message with mentions has them replaced", func(t *testing.T) {
+		b, rt := newSendBackend(t)
+		require.NoError(t, b.discord.State.MessageAdd(&discordgo.Message{
+			ID: "orig", ChannelID: "chan", GuildID: "guild", Content: "<@42> hello",
+			Author:   &discordgo.User{ID: "bob", Username: "bob"},
+			Mentions: []*discordgo.User{{ID: "42", Username: "carol"}},
+		}))
+
+		_, err := sendMessage(t, b, &pb.SendMessageChatRequest{
+			ChannelId: "chan", Text: "hi", Author: alice, AuthorBackend: irc,
+			ReplyTo: &pb.ReplyTarget{MessageId: "orig", Author: alice},
+		})
+		require.NoError(t, err)
+
+		assert.Empty(t, rt.fetches)
+		require.Len(t, rt.requests, 1)
+		assert.Equal(t, "-# ↪ "+link+": @carol hello\nhi", rt.requests[0].Body["content"])
+	})
+
+	t.Run("the message is looked up in the channel being sent to", func(t *testing.T) {
+		b, rt := newSendBackend(t)
+		rt.messages = map[string]string{"/api/v9/channels/gone/messages/orig": message("bob", "hello")}
+
+		_, err := sendMessage(t, b, &pb.SendMessageChatRequest{
+			ChannelId: "gone", Text: "hi", Author: alice, AuthorBackend: irc,
+			ReplyTo: &pb.ReplyTarget{MessageId: "orig", Author: alice},
+		})
+		require.NoError(t, err)
+
+		assert.Equal(t, []string{"/api/v9/channels/gone/messages/orig"}, rt.fetches)
+		require.Len(t, rt.requests, 1)
+		assert.Equal(t, "-# ↪ [alice](<https://discord.com/channels/@me/gone/orig>): hello\nhi", rt.requests[0].Body["content"])
+	})
+
+	t.Run("no message ID fetches nothing", func(t *testing.T) {
+		b, rt := newSendBackend(t)
+
+		_, err := sendMessage(t, b, &pb.SendMessageChatRequest{
+			ChannelId: "chan", Text: "hi", Author: alice, AuthorBackend: irc,
+			ReplyTo: &pb.ReplyTarget{Author: alice},
+		})
+		require.NoError(t, err)
+
+		assert.Empty(t, rt.fetches)
+		require.Len(t, rt.requests, 1)
+		assert.Equal(t, "-# ↪ alice\nhi", rt.requests[0].Body["content"])
+	})
+
+	t.Run("bot replies fetch nothing", func(t *testing.T) {
+		b, rt := newSendBackend(t)
+
+		_, err := sendMessage(t, b, &pb.SendMessageChatRequest{
+			ChannelId: "chan", Text: "hi", ReplyTo: &pb.ReplyTarget{MessageId: "orig", Author: alice},
+		})
+		require.NoError(t, err)
+
+		assert.Empty(t, rt.fetches)
 	})
 }
